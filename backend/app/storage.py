@@ -51,6 +51,8 @@ class EventStore:
         self._lock = threading.RLock()
         self._initialize()
         self._current_session_id = self._latest_session_id()
+        self._boot_observed_session_id = None
+        self._message_seen_since_boot = False
 
     def _connect(self):
         connection = sqlite3.connect(str(self.database_path), timeout=5)
@@ -169,8 +171,14 @@ class EventStore:
                 ).fetchone()
 
             if message["tipo"] == "BOOT":
-                if session is not None and self._is_duplicate(
-                    connection, session["id"], message, payload_json
+                if (
+                    session is not None
+                    and session["boot_seen"]
+                    and self._boot_observed_session_id == session["id"]
+                    and not self._message_seen_since_boot
+                    and self._is_duplicate(
+                        connection, session["id"], message, payload_json
+                    )
                 ):
                     return IngestResult(session["id"], True, received_at)
                 if session is None or session["boot_seen"]:
@@ -193,6 +201,8 @@ class EventStore:
                     (received_at, message["uptime_ms"], session_id),
                 )
                 self._current_session_id = session_id
+                self._boot_observed_session_id = session_id
+                self._message_seen_since_boot = False
             else:
                 if session is None:
                     session_id = str(uuid.uuid4())
@@ -207,7 +217,11 @@ class EventStore:
                 else:
                     session_id = session["id"]
                 if self._is_duplicate(connection, session_id, message, payload_json):
+                    if self._boot_observed_session_id == session_id:
+                        self._message_seen_since_boot = True
                     return IngestResult(session_id, True, received_at)
+                if self._boot_observed_session_id == session_id:
+                    self._message_seen_since_boot = True
 
             incident_row_id = None
             incident_id = message["incidente_id"]

@@ -63,6 +63,40 @@ class EventStoreTests(unittest.TestCase):
         self.assertEqual(self.store.list_incidents(20, 0)["total"], 1)
         self.assertEqual(len(self.store.get_incident(1)["events"]), 1)
 
+    def test_boot_starts_new_session_after_reopening_store(self):
+        boot = parse("SIV,1,0,0,BOOT,0")
+        state = parse("SIV,1,1,121,STATE,0,G,R,A_VERDE,NORMAL,5000")
+        first_boot = self.store.ingest(boot)
+        first_state = self.store.ingest(state)
+        self.assertEqual(first_boot.session_id, first_state.session_id)
+
+        reopened_store = EventStore(self.database_path)
+        second_boot = reopened_store.ingest(boot)
+        self.assertFalse(second_boot.duplicate)
+        self.assertNotEqual(first_boot.session_id, second_boot.session_id)
+
+        repeated_boot = reopened_store.ingest(boot)
+        self.assertTrue(repeated_boot.duplicate)
+        self.assertEqual(second_boot.session_id, repeated_boot.session_id)
+
+        second_state = reopened_store.ingest(state)
+        duplicate_state = reopened_store.ingest(state)
+        self.assertEqual(second_state.session_id, second_boot.session_id)
+        self.assertFalse(second_state.duplicate)
+        self.assertTrue(duplicate_state.duplicate)
+
+        third_boot = reopened_store.ingest(boot)
+        self.assertFalse(third_boot.duplicate)
+        self.assertNotEqual(second_boot.session_id, third_boot.session_id)
+
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            sessions = connection.execute(
+                "SELECT COUNT(*) FROM arduino_sessions"
+            ).fetchone()[0]
+            events = connection.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        self.assertEqual(sessions, 3)
+        self.assertEqual(events, 5)
+
     def test_lifecycle_and_events_share_incident(self):
         messages = [
             "SIV,1,0,120,BOOT,0",
@@ -452,7 +486,137 @@ class SerialWorkerTests(unittest.TestCase):
         self.assertEqual(store.get_incident(1)["incident_id"], 7)
         self.assertEqual(store.get_incident(1)["status"], "DETECTADA")
 
-    def test_worker_publishes_only_persisted_messages(self):
+    def test_worker_refreshes_state_from_db_duplicates_without_republishing_incidents(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        database_path = Path(temp_dir.name) / "serial.sqlite3"
+        initial_store = EventStore(database_path)
+        persisted_lines = [
+            "SIV,1,0,120,BOOT,0",
+            "SIV,1,1,121,STATE,0,G,R,A_VERDE,NORMAL,5000",
+            "SIV,1,2,1121,HEARTBEAT,0,G,R,A_VERDE,NORMAL,4000",
+            "SIV,1,3,8300,EMERGENCIA_DETECTADA,7,A,R,G,B_VERDE,143",
+        ]
+        for line in persisted_lines:
+            initial_store.ingest(parse(line))
+
+        store = EventStore(database_path)
+        status = RuntimeStatus()
+        lines = [
+            (line + "\n").encode("ascii") for line in persisted_lines[1:]
+        ]
+        published = []
+
+        class FakeSerial:
+            def readline(self):
+                if lines:
+                    return lines.pop(0)
+                time.sleep(0.005)
+                return b""
+
+            def close(self):
+                pass
+
+        worker = SerialWorker(
+            store,
+            status,
+            "/tmp/test-siv",
+            9600,
+            retry_seconds=0.1,
+            serial_factory=lambda _port, _baudrate: FakeSerial(),
+            on_message=lambda message, result: published.append(
+                websocket_message(message, result)
+            ),
+        )
+        worker.start()
+        self.addCleanup(worker.stop)
+        deadline = time.time() + 1
+        while len(published) < 2:
+            if time.time() >= deadline:
+                self.fail("el receptor no publicó el estado duplicado")
+            time.sleep(0.01)
+
+        snapshot = status.snapshot()
+        self.assertEqual(snapshot["semaforo_a"], "G")
+        self.assertEqual(snapshot["semaforo_b"], "R")
+        self.assertEqual(snapshot["fase"], "A_VERDE")
+        self.assertIsNotNone(snapshot["last_heartbeat_received_at"])
+        self.assertTrue(snapshot["controller_observed"])
+        self.assertEqual(
+            [message["type"] for message in published], ["state", "heartbeat"]
+        )
+
+        with closing(sqlite3.connect(database_path)) as connection:
+            events = connection.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        self.assertEqual(events, len(persisted_lines))
+
+    def test_worker_ignores_out_of_order_state_across_uptime_and_sequence_wrap(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        database_path = Path(temp_dir.name) / "serial.sqlite3"
+        store = EventStore(database_path)
+        status = RuntimeStatus()
+        lines = [
+            b"SIV,1,65534,4294967200,BOOT,0\n",
+            b"SIV,1,65535,4294967290,STATE,0,G,R,A_VERDE,NORMAL,5\n",
+            b"SIV,1,0,5,HEARTBEAT,0,R,G,B_VERDE,NORMAL,10\n",
+            b"SIV,1,65534,4294967280,STATE,0,G,R,A_VERDE,NORMAL,6\n",
+        ]
+
+        class FakeSerial:
+            def readline(self):
+                if lines:
+                    return lines.pop(0)
+                time.sleep(0.005)
+                return b""
+
+            def close(self):
+                pass
+
+        worker = SerialWorker(
+            store,
+            status,
+            "/tmp/test-siv",
+            9600,
+            retry_seconds=0.1,
+            serial_factory=lambda _port, _baudrate: FakeSerial(),
+        )
+        worker.start()
+        self.addCleanup(worker.stop)
+        deadline = time.time() + 1
+        while lines:
+            if time.time() >= deadline:
+                self.fail("el receptor no consumió todas las tramas")
+            time.sleep(0.01)
+        deadline = time.time() + 1
+        while status.snapshot()["last_heartbeat_received_at"] is None:
+            if time.time() >= deadline:
+                self.fail("el receptor no observó el heartbeat posterior al wrap")
+            time.sleep(0.01)
+        deadline = time.time() + 1
+        while True:
+            with closing(sqlite3.connect(database_path)) as connection:
+                events = connection.execute(
+                    "SELECT COUNT(*) FROM events"
+                ).fetchone()[0]
+            if events == 4:
+                break
+            if time.time() >= deadline:
+                self.fail("no se persistieron todas las tramas recibidas")
+            time.sleep(0.01)
+
+        snapshot = status.snapshot()
+        self.assertEqual(snapshot["semaforo_a"], "R")
+        self.assertEqual(snapshot["semaforo_b"], "G")
+        self.assertEqual(snapshot["fase"], "B_VERDE")
+        with closing(sqlite3.connect(database_path)) as connection:
+            sessions = connection.execute(
+                "SELECT COUNT(*) FROM arduino_sessions"
+            ).fetchone()[0]
+        self.assertEqual(sessions, 1)
+        self.assertEqual(events, 4)
+
+    def test_worker_does_not_republish_same_sequence_state(self):
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
         store = EventStore(Path(temp_dir.name) / "serial.sqlite3")
@@ -654,6 +818,49 @@ class WebSocketTests(unittest.TestCase):
                     self.assertEqual(third.receive_json()["data"]["incident_id"], 8)
 
         self.assertEqual(store.list_incidents(10, 0)["total"], 2)
+
+    def test_websocket_receives_db_duplicate_state_and_heartbeat(self):
+        database_path = Path(self.temp_dir.name) / "duplicates.sqlite3"
+        initial_store = EventStore(database_path)
+        persisted_lines = [
+            "SIV,1,0,120,BOOT,0",
+            "SIV,1,1,121,STATE,0,G,R,A_VERDE,NORMAL,5000",
+            "SIV,1,2,1121,HEARTBEAT,0,G,R,A_VERDE,NORMAL,4000",
+        ]
+        for line in persisted_lines:
+            initial_store.ingest(parse(line))
+
+        release_lines = threading.Event()
+        lines = [(line + "\n").encode("ascii") for line in persisted_lines[1:]]
+
+        class FakeSerial:
+            def readline(self):
+                if not release_lines.wait(5):
+                    return b""
+                if lines:
+                    return lines.pop(0)
+                time.sleep(0.005)
+                return b""
+
+            def close(self):
+                pass
+
+        app = create_app(
+            Settings(database_path=database_path, serial_enabled=True),
+            serial_factory=lambda _port, _baudrate: FakeSerial(),
+        )
+        with TestClient(app) as client:
+            with client.websocket_connect("/ws/monitor") as websocket:
+                initial = websocket.receive_json()
+                self.assertEqual(initial["type"], "snapshot")
+                release_lines.set()
+                state = websocket.receive_json()
+                heartbeat = websocket.receive_json()
+
+        self.assertEqual(state["type"], "state")
+        self.assertEqual(state["data"]["semaforo_a"], "G")
+        self.assertEqual(heartbeat["type"], "heartbeat")
+        self.assertEqual(heartbeat["data"]["semaforo_b"], "R")
 
     def test_connection_loss_recovery_and_no_clients(self):
         hub = self.app.state.websocket_hub

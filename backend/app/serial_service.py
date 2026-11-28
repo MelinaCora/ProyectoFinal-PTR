@@ -2,7 +2,7 @@ import logging
 import threading
 import time
 
-from tools.serial_protocol import ProtocoloError, parsear_mensaje
+from tools.serial_protocol import ProtocoloError, RastreadorSecuencia, parsear_mensaje
 
 from .storage import EventStore, utc_now
 
@@ -249,6 +249,7 @@ class SerialWorker:
                 if self.status.connected():
                     self._notify_connection()
                 LOGGER.info("Puerto serial conectado: %s a %s baudios", self.port, self.baudrate)
+                sequence_tracker = RastreadorSecuencia()
                 while not self._stop.is_set():
                     line = port.readline()
                     if not line:
@@ -260,10 +261,24 @@ class SerialWorker:
                         LOGGER.warning("Trama SIV inválida: %s", exc)
                         continue
                     received_at = utc_now()
+                    sequence_warnings = sequence_tracker.observar(message)
+                    is_current = not any(
+                        warning.startswith(
+                            ("Secuencia duplicada:", "Secuencia fuera de orden:")
+                        )
+                        for warning in sequence_warnings
+                    )
                     result = self.store.ingest(message, received_at)
-                    if not result.duplicate:
+                    if message["tipo"] == "BOOT" and result.duplicate:
+                        is_current = False
+                    if is_current:
                         self.status.observe(message, result)
-                    if self.on_message is not None and not result.duplicate:
+                    publish_duplicate_state = message["tipo"] in {"STATE", "HEARTBEAT"}
+                    if (
+                        self.on_message is not None
+                        and is_current
+                        and (not result.duplicate or publish_duplicate_state)
+                    ):
                         try:
                             self.on_message(message, result)
                         except Exception:

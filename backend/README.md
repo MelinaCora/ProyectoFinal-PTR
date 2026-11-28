@@ -67,6 +67,15 @@ significa que el controlador esté conectado u operativo. Si no se recibe un
 heartbeat durante 5 segundos, el estado se informa como desactualizado y
 `controller_observed` pasa a `false`.
 
+Cada `BOOT` observado abre una sesión nueva si la sesión actual ya había
+registrado un arranque; una retransmisión idéntica inmediata se deduplica dentro
+de la sesión recién abierta. Si el backend comienza a leer después del `BOOT`,
+no es posible determinar con certeza si una secuencia o un `uptime_ms` menor
+indica un reinicio, un desbordamiento o una trama antigua fuera de orden. En
+ese caso se conserva la sesión existente para persistencia, mientras que las
+tramas válidas actuales sí actualizan el estado en memoria. No se infiere una
+sesión nueva solo por el retroceso de contadores.
+
 ## WebSocket de monitoreo
 
 Conectá uno o varios clientes observadores a:
